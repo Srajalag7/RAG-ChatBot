@@ -91,9 +91,10 @@ class ChatService:
             raise Exception("Database not connected")
         
         try:
-            # Get chat details
+            # Get chat details with conversations in a single query
+            # Optimized to reduce database round trips
             chat_result = self.db.client.table("chats")\
-                .select("*")\
+                .select("*, conversations(*)")\
                 .eq("id", chat_id)\
                 .execute()
             
@@ -102,15 +103,14 @@ class ChatService:
             
             chat = chat_result.data[0]
             
-            # Get conversations
-            conversations_result = self.db.client.table("conversations")\
-                .select("*")\
-                .eq("chat_id", chat_id)\
-                .order("conversation_order")\
-                .execute()
+            # Extract conversations from the nested response
+            conversations_data = chat.get("conversations", [])
+
+            # Sort conversations by order (since nested order might not be guaranteed)
+            conversations_data.sort(key=lambda x: x.get("conversation_order", 0))
             
             conversations = []
-            for conv in conversations_result.data:
+            for conv in conversations_data:
                 conversations.append(ConversationResponse(
                     id=conv["id"],
                     chat_id=conv["chat_id"],
