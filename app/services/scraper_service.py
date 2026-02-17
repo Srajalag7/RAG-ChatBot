@@ -1,10 +1,9 @@
-import json
 import re
-import time
+import asyncio
+import aiohttp
 from datetime import datetime
-from typing import List, Dict, Set, Optional
+from typing import List, Dict, Set, Optional, Tuple
 from urllib.parse import urljoin, urlparse
-import requests
 from bs4 import BeautifulSoup
 
 from app.config.settings import settings
@@ -51,56 +50,26 @@ class ScraperService:
             if existing_urls:
                 print(f"Found {len(existing_urls)} existing URLs in database for site '{site_name}'")
         
-        # Extract all links first
+        # Extract all links and process content in a single pass
         all_urls_set: Set[str] = set()
         url_data_list: List[UrlData] = []
-        content_pages_count = 0
         
-        for base_url in enabled_urls:
-            print(f"Extracting links from {base_url} with max_depth={depth}...")
-            urls = self._extract_all_links(base_url, depth)
-            
-            for url, url_depth in urls.items():
-                if url not in all_urls_set:
-                    all_urls_set.add(url)
-                    
-                    # Check if URL already exists in database
-                    if url in existing_urls:
-                        print(f"Skipping existing URL: {url}")
-                        continue
-                    
-                    # Process new URL
-                    print(f"Processing new URL: {url}")
-                    
-                    # Extract content and save immediately
-                    content_data = self._extract_page_content(url)
-                    content = content_data.get('content') if content_data else None
-                    title = content_data.get('title') if content_data else None
-                    status_code = content_data.get('status_code') if content_data else None
-                    
-                    if content and len(content.strip()) > 0:
-                        content_pages_count += 1
-                        
-                        # Save to database immediately
-                        if database_service.is_connected():
-                            await database_service.save_url_with_content(
-                                site_name, url, url_depth, content, title
-                            )
-                    
-                    url_data_list.append(
-                        UrlData(
-                            url=url,
-                            discovered_at=datetime.now().isoformat(),
-                            depth=url_depth,
-                            content=content,
-                            content_length=len(content) if content else 0,
-                            title=title,
-                            status_code=status_code
-                        )
-                    )
+        async with aiohttp.ClientSession() as session:
+            for base_url in enabled_urls:
+                print(f"Starting crawl for {base_url} with max_depth={depth}...")
+                await self._process_crawl(
+                    session,
+                    base_url,
+                    depth,
+                    existing_urls,
+                    all_urls_set,
+                    url_data_list,
+                    site_name
+                )
+        
+        # Calculate content pages count
+        content_pages_count = sum(1 for url_data in url_data_list if url_data.content and len(url_data.content) > 0)
 
-                    print(f"Added new URL: {url} to list")
-        
         # Create output data
         scraped_at = datetime.now().isoformat()
         output_data = ScrapedDataOutput(
@@ -115,18 +84,19 @@ class ScraperService:
         
         return output_data
     
-    def _extract_all_links(self, base_url: str, max_depth: int) -> Dict[str, int]:
+    async def _process_crawl(
+        self,
+        session: aiohttp.ClientSession,
+        base_url: str,
+        max_depth: int,
+        existing_urls: Set[str],
+        all_urls_set: Set[str],
+        url_data_list: List[UrlData],
+        site_name: str
+    ):
         """
-        Extract all links from a website up to max_depth
-        
-        Args:
-            base_url: Starting URL
-            max_depth: Maximum depth for link extraction
-        
-        Returns:
-            Dictionary mapping URLs to their depth level
+        Process crawl for a base URL: discover links and extract content in one pass.
         """
-        url_depth_map: Dict[str, int] = {}
         visited_urls: Set[str] = set()
         urls_to_process: List[tuple[str, int]] = [(base_url, 0)]
         
@@ -135,52 +105,132 @@ class ScraperService:
             
             if current_url in visited_urls or current_depth > max_depth:
                 continue
-                
+
+            # If we've seen this URL globally in this scrape session, skip reprocessing
+            if current_url in all_urls_set:
+                 continue
+
             visited_urls.add(current_url)
-            url_depth_map[current_url] = current_depth
+            all_urls_set.add(current_url)
             
-            if current_depth < max_depth:
-                # Extract links from current page
-                links = self._extract_links_from_page(current_url)
-                print(f"Found {len(links)} links from {current_url}")
-                
-                for link in links:
-                    if link not in visited_urls and link not in [url for url, _ in urls_to_process]:
-                        urls_to_process.append((link, current_depth + 1))
-        
-        print(f"Found {len(url_depth_map)} URLs from {base_url}")
-        return url_depth_map
-    
-    def _extract_links_from_page(self, url: str) -> List[str]:
-        """Extract all links from a single page"""
-        try:
-            response = requests.get(
-                url, 
-                timeout=self.settings.request_timeout,
-                headers={'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'}
+            print(f"Processing: {current_url} (depth {current_depth})")
+
+            # Fetch and Parse (Once!)
+            soup, status_code, title = await self._fetch_soup_async(session, current_url)
+            
+            # Even if fetch failed, we record the attempt
+            content = None
+
+            if soup:
+                # Extract links for BFS (only if we are not at max depth)
+                if current_depth < max_depth:
+                    links = self._extract_links_from_soup(soup, current_url)
+                    print(f"Found {len(links)} links from {current_url}")
+                    for link in links:
+                        if link not in visited_urls and link not in all_urls_set:
+                             urls_to_process.append((link, current_depth + 1))
+
+                # Extract Content (if not existing in DB)
+                if current_url in existing_urls:
+                    print(f"Skipping existing URL content: {current_url}")
+                    # We still crawled it to find links, but we don't save content
+                else:
+                    content_data = self._extract_content_from_soup(soup)
+                    content = content_data['content']
+
+                    if content and len(content.strip()) > 0:
+                        if database_service.is_connected():
+                            await database_service.save_url_with_content(
+                                site_name, current_url, current_depth, content, title
+                            )
+
+            url_data_list.append(
+                UrlData(
+                    url=current_url,
+                    discovered_at=datetime.now().isoformat(),
+                    depth=current_depth,
+                    content=content,
+                    content_length=len(content) if content else 0,
+                    title=title,
+                    status_code=status_code
+                )
             )
+
+    async def _fetch_soup_async(self, session: aiohttp.ClientSession, url: str) -> Tuple[Optional[BeautifulSoup], int, Optional[str]]:
+        """
+        Fetches a URL asynchronously and returns the parsed soup, status code, and title.
+        Respects request_delay.
+        """
+        try:
+            if self.settings.request_delay > 0:
+                await asyncio.sleep(self.settings.request_delay)
+
+            timeout = aiohttp.ClientTimeout(total=self.settings.request_timeout)
+            headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'}
             
-            if response.status_code != 200:
-                return []
+            async with session.get(url, timeout=timeout, headers=headers) as response:
+                status_code = response.status
+
+                if status_code != 200:
+                    return None, status_code, None
+
+                # Read content as bytes to let BeautifulSoup handle encoding
+                content = await response.read()
+                soup = BeautifulSoup(content, 'html.parser')
+
+                title_tag = soup.find('title')
+                title = title_tag.get_text().strip() if title_tag else None
+
+                return soup, status_code, title
             
-            soup = BeautifulSoup(response.content, 'html.parser')
-            links = []
-            
-            # Extract all href attributes
+        except Exception as e:
+            print(f"Error fetching {url}: {str(e)}")
+            return None, 0, None
+
+    def _extract_links_from_soup(self, soup: BeautifulSoup, url: str) -> List[str]:
+        """Extract all valid links from a soup object"""
+        links = []
+        try:
             for link in soup.find_all('a', href=True):
                 href = link['href']
                 absolute_url = urljoin(url, href)
                 
-                # Filter out unwanted URLs
                 if self._is_valid_url(absolute_url, url):
                     links.append(absolute_url)
+        except Exception as e:
+            print(f"Error extracting links from soup: {str(e)}")
             
-            return list(set(links))  # Remove duplicates
+        return list(set(links))
+
+    def _extract_content_from_soup(self, soup: BeautifulSoup) -> Dict:
+        """Extract cleaned content from soup"""
+        try:
+            # Create a copy or work on the soup directly?
+            # Scripts were removed in original _extract_page_content.
+            # Removing them here affects the soup object passed to _extract_links_from_soup?
+            # NO, we called _extract_links_from_soup BEFORE this method in _process_crawl.
+            # So we are safe to modify soup here.
+
+            for script in soup(["script", "style"]):
+                script.decompose()
+
+            main_content = soup.find('main') or soup.find('article') or soup.find('div', class_='content')
+            if main_content:
+                content = main_content.get_text()
+            else:
+                content = soup.get_text()
+
+            content = self._normalize_content(content)
+
+            if len(content) > self.settings.max_content_length:
+                content = content[:self.settings.max_content_length]
+
+            return {'content': content, 'content_length': len(content)}
             
         except Exception as e:
-            print(f"Error extracting links from {url}: {str(e)}")
-            return []
-    
+            print(f"Error extracting content from soup: {str(e)}")
+            return {'content': None, 'content_length': 0}
+
     def _is_valid_url(self, url: str, base_url: str) -> bool:
         """Check if URL is valid for scraping"""
         try:
@@ -220,65 +270,6 @@ class ScraperService:
         if len(url_path) > len(base_path):
             return len(url_path) - len(base_path)
         return 0
-    
-    def _extract_page_content(self, url: str) -> Optional[Dict]:
-        """Extract content from a single page"""
-        try:
-            print(f"Extracting content from: {url}")
-            
-            # Add delay between requests
-            if self.settings.request_delay > 0:
-                time.sleep(self.settings.request_delay)
-            
-            response = requests.get(
-                url, 
-                timeout=self.settings.request_timeout,
-                headers={'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'}
-            )
-            
-            if response.status_code != 200:
-                return {
-                    'content': None,
-                    'content_length': 0,
-                    'title': None,
-                    'status_code': response.status_code
-                }
-            
-            # Parse HTML content
-            soup = BeautifulSoup(response.content, 'html.parser')
-            
-            # Extract title
-            title_tag = soup.find('title')
-            title = title_tag.get_text().strip() if title_tag else None
-            
-            # Remove script and style elements
-            for script in soup(["script", "style"]):
-                script.decompose()
-            
-            # Get main content areas
-            main_content = soup.find('main') or soup.find('article') or soup.find('div', class_='content')
-            if main_content:
-                content = main_content.get_text()
-            else:
-                content = soup.get_text()
-            
-            # Clean and normalize content
-            content = self._normalize_content(content)
-            
-            # Limit content length
-            if len(content) > self.settings.max_content_length:
-                content = content[:self.settings.max_content_length]
-            
-            return {
-                'content': content,
-                'content_length': len(content),
-                'title': title,
-                'status_code': response.status_code
-            }
-            
-        except Exception as e:
-            print(f"Error extracting content from {url}: {str(e)}")
-            return None
     
     def _normalize_content(self, content: str) -> str:
         """Normalize and clean content"""
@@ -324,4 +315,3 @@ class ScraperService:
 
 # Global scraper service instance
 scraper_service = ScraperService()
-
